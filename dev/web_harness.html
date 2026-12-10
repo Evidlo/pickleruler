@@ -48,6 +48,9 @@
     check('blank point 2 keeps scale', P.scale()[0], 0.1);
     same('reference unchanged', S.scaleSrc === line, true);
     check('offset line: start value + scaled distance', +hover([250, 582]).copy, 115);
+    hover([250, 553]);
+    clicks([250, 553], [300, 583]);
+    same('shape points land on hover snap points', S.shapes.pop().pts.join(';'), '250,550;300,580');
     key('a'); clicks([200, 200], [300, 200], [300, 300]); ev('mousedown', [0, 0], { button: 2 });
     const poly = S.shapes.at(-1);
     same('area in image units', P.shortLabel(poly), '50 mm²');
@@ -98,6 +101,35 @@
     drag([600, 320], [620, 320]);
     check('drag inside circle moves centre', by('circle').pts[0][0], 620);
     check('drag inside circle keeps radius', dist2(by('circle').pts), 50);
+    S.shapes.length = 0; S.sel = null; S.scaleK = null; S.scaleSrc = null;
+    const G = [[6, 1, 150], [0.5, 5, 100], [0.002, 0.003, 1]], board = q => P.applyH(G, q);
+    const SEGS = [[[0, 0], [100, 0]], [[0, 0], [0, 80]], [[100, 0], [100, 80]], [[0, 80], [100, 80]],
+                  [[0, 0], [100, 80]], [[20, 10], [30, 70]]];
+    const exact = (...qs) => { S.shapes.at(-1).pts = qs.map(board); return S.shapes.at(-1); };  // clicks round to whole px
+    key('l'); clicks(board([10, 40]), board([90, 40]));
+    const probe = exact([10, 40], [90, 40]);
+    SEGS.forEach(([a, b], n) => {
+      clicks(board(a), board(b)); exact(a, b); key('h'); values(String(dist2([a, b])), n === 0 ? 'mm' : '');
+      same(`${n + 1} known lengths: homography fitted`, !!S.homog, n + 1 >= 5);
+    });
+    same('known length label', P.shortLabel(S.shapes[1]), '100 mm (known 100 Δ+0.0)');
+    check('perspective line measures true length', P.span(probe), 80);
+    same('probe label', P.shortLabel(probe), '80 mm');
+    key('p'); clicks(board([90, 30]), board([60, 30]), board([60, 60])); exact([90, 30], [60, 30], [60, 60]);
+    same('protractor gives the board angle', P.shortLabel(S.shapes.at(-1)), '90.00°');
+    key('o'); clicks(board([50, 65]), board([58, 65]));
+    const circ = exact([50, 65], [58, 65]);
+    check('circle radius on the board', P.span(circ), 8);
+    check('ellipse outline lies on the board circle',
+          Math.max(...P.circlePts(circ).map(p => Math.abs(dist2([P.plane(p), P.plane(circ.pts[0])]) - 8))), 0);
+    const he = hover(board([50, 73])).copy.split(',');
+    check('hover on ellipse edge: radius', +he[0], 8, 0.04); check('hover on ellipse edge: angle', +he[1], 270, 0.004);
+    const rs = P.refs();
+    P.remove(rs.at(-1));
+    same('5 known lengths keep the homography', !!S.homog, true);
+    P.remove(rs.at(-2));
+    same('4 known lengths drop it', S.homog, null);
+    same('back to pixels', P.units(), null);
     key('?');
     hover([600, 280]);
     out.push(P.report());

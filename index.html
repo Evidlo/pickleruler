@@ -84,7 +84,7 @@
 </div>
 
 <div id="hud">
-  <div id="title"><b>pickleruler</b> <span id="version" class="dim"></span> &nbsp;·&nbsp; <kbd>?</kbd> help &nbsp;·&nbsp; <kbd>h</kbd> hide &nbsp;·&nbsp; drag to move</div>
+  <div id="title"><b>pickleruler</b> <span id="version" class="dim"></span> &nbsp;·&nbsp; <kbd>?</kbd> help &nbsp;·&nbsp; <kbd>H</kbd> hide &nbsp;·&nbsp; drag to move</div>
   <div class="bar" id="tools"></div>
   <div class="bar" id="sources">
     <button data-act="live" id="livebtn"><kbd>f</kbd> Live</button>
@@ -103,7 +103,7 @@
 <script>
 'use strict';
 
-const VERSION = '0.0.8';
+const VERSION = '0.0.9';
 const NEED = { line: 2, axis: 2, angle: 3, circle: 2, pt: 1, poly: 0, path: 0 };
 const TOOLS = [
   ['pan', 'v', 'Pan'], ['line', 'l', 'Line'], ['angle', 'p', 'Protractor'], ['poly', 'a', 'Area'],
@@ -111,7 +111,7 @@ const TOOLS = [
 ];
 const HINTS = {
   pan: 'drag handle: reshape · drag edge: move it · drag inside area/circle: move all · {c} calibrates',
-  line: 'click-click or drag · {Shift} snaps 45° · {c} calibrates start/end values',
+  line: 'click-click or drag · {Shift} snaps 45° · {c} calibrates start/end values · {h} known length (homography)',
   angle: 'click arm end, vertex, other arm end',
   poly: 'click vertices · {right-click}/{Enter}/{double-click} closes · {c} calibrates known area',
   path: 'click vertices · {right-click}/{Enter}/{double-click} ends · {c} calibrates start/end values',
@@ -119,6 +119,8 @@ const HINTS = {
 };
 const HELP = [
   ['tools', '{v} pan/select  {l} line  {p} protractor  {a} area  {t} path  {o} circle  {d} digitize'],
+  ['plane', '{h} on a line: known length · ≥5 spread over one flat plane, varied directions → homography'],
+  ['', 'all measurements then follow that plane\'s perspective (circles drawn as ellipses)'],
   ['mouse', 'wheel zoom · left-drag pans (pan tool) · middle-drag pans (any tool)'],
   ['', '{Shift} snaps 45° · {right-click}/{Enter}/{double-click} finishes area/path'],
   ['calib', '{c}/{right-click} calibrate step by step at the point · {Enter} next · {Esc} cancel'],
@@ -128,12 +130,12 @@ const HELP = [
   ['hover', 'line: value · path: distance along · circle: angle from centre→edge, radius'],
   ['edit', 'pan tool: drag handle reshapes · drag edge moves it · drag inside area/circle moves all'],
   ['', '{Del} delete · {u} undo'],
-  ['view', '{m} loupe · {x} crosshair · {r} reset view · {h} hide panel · {?} help'],
+  ['view', '{m} loupe · {x} crosshair · {r} reset view · {H} hide panel · {?} help'],
   ['source', '{w} capture window · {f} live on/off · {Ctrl+V} paste · {i} open · drop a file'],
   ['output', '{y} copy readout · {Y} copy points CSV · {E} copy report · {P} save PNG · {Esc} back'],
 ];
 const CAL_KINDS = ['line', 'axis', 'path', 'circle'];
-const COL = { shape: '#ffd400', sel: '#00e5ff', preview: '#ff4fd8', axis: '#7cfc00', pt: '#ff5c5c',
+const COL = { shape: '#ffd400', sel: '#00e5ff', preview: '#ff4fd8', axis: '#7cfc00', ref: '#ff9f1a', pt: '#ff5c5c',
               cross: '#b0b0b0', value: '#ffffff', hot: '#ffffff' };
 const FONT = '12px ui-monospace, "DejaVu Sans Mono", Menlo, Consolas, monospace';
 const HIT = 8, LOUPE_N = 15, LOUPE_MAG = 10;
@@ -163,11 +165,12 @@ const heading = (a, b) => deg(Math.atan2(a[1] - b[1], b[0] - a[0]));
 
 const polyLen = pts => pts.slice(1).reduce((acc, p, i) => acc + dist(pts[i], p), 0);
 
+// nearest point on a polyline: [distance, foot, arc length from start, segment index]
 function polyFoot(pts, p) {
   let best = null, s0 = 0;
   for (let i = 0; i + 1 < pts.length; i++) {
     const a = pts[i], b = pts[i + 1], t = clamp01(segParam(p, a, b)), f = lerp(a, b, t);
-    const cand = [dist(p, f), f, s0 + t * dist(a, b)];
+    const cand = [dist(p, f), f, s0 + t * dist(a, b), i];
     best = !best || cand[0] < best[0] ? cand : best;
     s0 += dist(a, b);
   }
@@ -193,6 +196,105 @@ function angleExtent(pts) {
   return [start, mod(heading(v, b) - start + 180, 360) - 180];
 }
 
+// -------------------------------------------------------------- homography
+const MIN_REFS = 5, CIRCLE_N = 96;
+const matMul = (A, B) => A.map((_, i) => [0, 1, 2].map(j => A[i][0] * B[0][j] + A[i][1] * B[1][j] + A[i][2] * B[2][j]));
+
+function matInv([[a, b, c], [d, e, f], [g, h, k]]) {
+  const adj = [[e * k - f * h, c * h - b * k, b * f - c * e],
+               [f * g - d * k, a * k - c * g, c * d - a * f],
+               [d * h - e * g, b * g - a * h, a * e - b * d]];
+  const det = a * adj[0][0] + b * adj[1][0] + c * adj[2][0];
+  return adj.map(row => row.map(v => v / det));
+}
+
+const hWeight = (M, p) => M[2][0] * p[0] + M[2][1] * p[1] + M[2][2];
+const applyH = (M, p) => {
+  const w = hWeight(M, p);
+  return [(M[0][0] * p[0] + M[0][1] * p[1] + M[0][2]) / w, (M[1][0] * p[0] + M[1][1] * p[1] + M[1][2]) / w];
+};
+
+// local length scale of map M at p: √|det J|
+function hLocal(M, p, e = 0.5) {
+  const ax = applyH(M, [p[0] - e, p[1]]), bx = applyH(M, [p[0] + e, p[1]]);
+  const ay = applyH(M, [p[0], p[1] - e]), by = applyH(M, [p[0], p[1] + e]);
+  return Math.sqrt(Math.abs((bx[0] - ax[0]) * (by[1] - ay[1]) - (bx[1] - ax[1]) * (by[0] - ay[0]))) / (2 * e);
+}
+
+// Gaussian elimination with partial pivoting: [x, smallest |pivot|]
+function solve(A, b) {
+  const n = b.length, M = A.map((row, i) => [...row, b[i]]);
+  let small = Infinity;
+  for (let i = 0; i < n; i++) {
+    let p = i;
+    for (let r = i + 1; r < n; r++) if (Math.abs(M[r][i]) > Math.abs(M[p][i])) p = r;
+    [M[i], M[p]] = [M[p], M[i]];
+    const piv = M[i][i] || 1e-300;
+    small = Math.min(small, Math.abs(piv));
+    for (let r = i + 1; r < n; r++) {
+      const f = M[r][i] / piv;
+      M[r] = M[r].map((v, j) => v - f * M[i][j]);
+    }
+  }
+  const x = Array(n).fill(0);
+  for (let i = n - 1; i >= 0; i--) {
+    let acc = M[i][n];
+    for (let j = i + 1; j < n; j++) acc -= M[i][j] * x[j];
+    x[i] = acc / (M[i][i] || 1e-300);
+  }
+  return [x, small];
+}
+
+// Levenberg–Marquardt on residual function res: [params, cost, JᵀJ]
+function lm(res, th, iters = 200) {
+  const n = th.length, sq = r => r.reduce((a, v) => a + v * v, 0);
+  let r = res(th), cost = sq(r), lam = 1e-3, A = null;
+  for (let it = 0; it < iters; it++) {
+    const J = th.map((v, j) => {
+      const step = 1e-7 * Math.max(1, Math.abs(v)), t2 = th.slice();
+      t2[j] += step;
+      return res(t2).map((a, i) => (a - r[i]) / step);
+    });
+    A = J.map(a => J.map(b => a.reduce((acc, v, i) => acc + v * b[i], 0)));
+    const grad = J.map(a => -a.reduce((acc, v, i) => acc + v * r[i], 0));
+    const [delta] = solve(A.map((row, i) => row.map((v, j) => v + (i === j ? lam * A[i][i] : 0))), grad);
+    const next = th.map((v, i) => v + delta[i]), rn = res(next), cn = sq(rn);
+    if (cn < cost) {
+      const done = cost - cn <= 1e-14 * cost;
+      [th, r, cost, lam] = [next, rn, cn, lam / 3];
+      if (done || cost < 1e-24) break;
+    } else if ((lam *= 4) > 1e12) break;
+  }
+  return [th, cost, A];
+}
+
+// image px → plane units: normalise by (c, L), projective (g, h), then upper-triangular K
+function planeMatrix([k1, k2, k3, g, h], c, L) {
+  const N = [[1 / L, 0, -c[0] / L], [0, 1 / L, -c[1] / L], [0, 0, 1]];
+  return matMul([[k1, k2, 0], [0, k3, 0], [0, 0, 1]], matMul([[1, 0, 0], [0, 1, 0], [g, h, 1]], N));
+}
+
+// homography (up to a rigid motion) from segments [[a, b, known length]]: [image → plane matrix, residuals].
+// 5 unknowns: scale, 2 affine, 2 projective.
+function fitPlane(refs, c, L) {
+  if (refs.length < MIN_REFS) throw new Error(`needs ${MIN_REFS} known lengths`);
+  const ends = refs.flatMap(([a, b]) => [a, b]);
+  const res = th => {
+    const M = planeMatrix(th, c, L);
+    if (Math.min(...ends.map(p => hWeight(M, p))) <= 1e-9) return refs.map(() => 1e30);
+    return refs.map(([a, b, v]) => dist(applyH(M, a), applyH(M, b)) - v);
+  };
+  const ks = refs.map(([a, b, v]) => v * L / Math.max(dist(a, b), 1e-12)).sort((x, y) => x - y);
+  const k0 = (ks[(ks.length - 1) >> 1] + ks[ks.length >> 1]) / 2;
+  const starts = [0, 0.3, -0.3].flatMap(g => [0, 0.3, -0.3].map(h => [k0, 0, k0, g, h]));
+  const [th, cost, A] = starts.map(t => lm(res, t)).reduce((a, b) => (b[1] < a[1] ? b : a));
+  const d = A.map((row, i) => 1 / Math.sqrt(Math.max(row[i], 1e-300)));
+  const [, small] = solve(A.map((row, i) => row.map((v, j) => v * d[i] * d[j])), [0, 0, 0, 0, 0]);
+  if (small < 1e-9 || cost >= 1e29) throw new Error('lengths too clustered or parallel: spread them out in varied directions');
+  const [k1, k2, k3, g, h] = th, fixed = [Math.abs(k1), Math.sign(k1 || 1) * k2, Math.abs(k3), g, h];
+  return [planeMatrix(fixed, c, L), res(fixed)];
+}
+
 const fmt = v => String(Number(v.toPrecision(6)));
 const f1 = v => v.toFixed(1);
 const esc = s => s.replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
@@ -201,6 +303,7 @@ const esc = s => s.replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&g
 // (key, prompt) for each step of the calibration dialogue
 function calSteps(kind) {
   if (kind === 'poly') return [['area', 'known area'], ['unit', 'units']];
+  if (kind === 'ref') return [['known', 'known length'], ['unit', 'units']];
   const [a, b] = kind === 'circle' ? ['centre', 'edge'] : ['point 1', 'point 2'];
   const extra = { axis: [['log', 'log scale?']], circle: [['cw', 'clockwise?']] }[kind] || [];
   return [['v0', `calibrate ${a}`], ['v1', `calibrate ${b}`], ['unit', 'units'], ...extra];
@@ -215,15 +318,15 @@ const calPrevious = s => Object.fromEntries(['log', 'cw'].map(k => [k, s.cal && 
 function calAnswer(key, text, answers, prev, kind, scaled) {
   if (key === 'v1' && !text && kind !== 'axis' && scaled) return KEEP;
   if (key === 'v1' && !text) throw new Error('needs a value (no scale set yet)');
-  if (['v0', 'v1', 'area'].includes(key)) {
+  if (['v0', 'v1', 'area', 'known'].includes(key)) {
     if (!text) return null;
     const v = Number(text);
     if (isNaN(v)) throw new Error('not a number');
     if (key === 'v1' && v === answers.v0) throw new Error('must differ from the first value');
-    if (key === 'area' && v <= 0) throw new Error('area must be positive');
+    if (['area', 'known'].includes(key) && v <= 0) throw new Error(`${key === 'area' ? 'area' : 'length'} must be positive`);
     return v;
   }
-  if (key === 'unit') return text.replace(/(\^2|²)$/, '');
+  if (key === 'unit') return (text || prev.unit || '').replace(/(\^2|²)$/, '');
   const t = (text || prev[key] || 'no').toLowerCase();
   if (!['y', 'yes', 'n', 'no'].includes(t)) throw new Error('answer yes or no');
   const yes = t[0] === 'y';
@@ -231,7 +334,7 @@ function calAnswer(key, text, answers, prev, kind, scaled) {
   return yes;
 }
 
-// length that a shape's end value sits at: radius for circles, path length otherwise
+// image-px length that a shape's end value sits at: radius for circles, path length otherwise
 const spanPx = s => (s.kind === 'circle' ? dist(s.pts[0], s.pts[1]) : polyLen(s.pts));
 
 const calStr = cal =>
@@ -256,7 +359,7 @@ let g = cv.getContext('2d');
 let V = { z: 1, tx: 0, ty: 0 };
 let W = 0, H = 0, dpr = 1;
 const S = {
-  has: false, source: '', shapes: [], cur: null, sel: null, scaleK: null, scaleSrc: null,
+  has: false, source: '', shapes: [], cur: null, sel: null, scaleK: null, scaleSrc: null, homog: null, hFit: null, hUnit: '',
   mouse: [-1e4, -1e4], mouseIn: false, shift: false, drag: null, press: null,
   hover: null, preview: null, loupe: true, cross: true, calflow: null, msg: '', tool: 'line',
   stream: null, live: false, viewTouched: false,
@@ -271,30 +374,85 @@ const cursorPoint = () => findHover()?.foot ?? snapped(im(...S.mouse), S.cur ? S
 // [units per px, unit] for the whole image, or null
 const scale = () => S.scaleK;
 
-// fix the image scale from shape s having known length (or area, for polygons) `value`
-function setScale(s, value, unit) {
+// image px → measuring units: the homography, else the uniform scale
+function planeM() {
+  const k = S.scaleK ? S.scaleK[0] : 1;
+  return S.homog || [[k, 0, 0], [0, k, 0], [0, 0, 1]];
+}
+const plane = p => applyH(planeM(), p);
+const plen = (pts, closed = false) => polyLen((closed ? [...pts, pts[0]] : pts).map(plane));
+
+// length that a shape's end value sits at, in units: radius for circles, path length otherwise
+const span = s => (s.kind === 'circle' ? dist(plane(s.pts[0]), plane(s.pts[1])) : plen(s.pts));
+
+// image outline of a circle that is round on the measuring plane
+function circlePts(s) {
+  const [cx, cy] = plane(s.pts[0]), R = span(s), inv = matInv(planeM());
+  return [...Array(CIRCLE_N).keys()].map(i => {
+    const a = 2 * Math.PI * i / CIRCLE_N;
+    return applyH(inv, [cx + R * Math.cos(a), cy + R * Math.sin(a)]);
+  });
+}
+
+// unit name of the measuring plane ('' allowed), or null for pixels
+const units = () => (S.homog ? S.hUnit : S.scaleK ? S.scaleK[1] : null);
+const unit = () => units() ?? 'px';
+
+// fix the image scale from shape s having known length (or area, for polygons) `value`.
+// with a homography, rescales the known lengths instead so s measures `value`: returns the refit message.
+function setScale(s, value, u) {
   const k = s.kind === 'poly' ? Math.sqrt(value / Math.max(shoelace(s.pts), 1e-12)) : value / Math.max(spanPx(s), 1e-12);
-  S.scaleK = [k, unit];
+  S.scaleK = [k, u];
   S.scaleSrc = s;
+  if (!S.homog) return null;
+  const f = s.kind === 'poly' ? Math.sqrt(value / Math.max(shoelace(s.pts.map(plane)), 1e-12)) : value / Math.max(span(s), 1e-12);
+  refs().forEach(r => { r.known *= f; });
+  S.hUnit = u;
+  return 'known lengths rescaled · ' + refit();
 }
 
-const unit = () => (S.scaleK ? S.scaleK[1] : 'px');
-
-// value at px along a line/path (or radius of a circle): its start offset plus scaled distance
-function alongValue(s, px) {
+// value at distance d (units) along a line/path (or radius of a circle): its start offset plus d
+function alongValue(s, d) {
   const cal = s.cal || { v0: 0, dir: 1 };
-  return cal.v0 + cal.dir * px * (S.scaleK ? S.scaleK[0] : 1);
+  return cal.v0 + cal.dir * d;
 }
 
-function fmtLen(px) {
-  const sc = scale();
-  return sc ? `${fmt(px * sc[0])} ${sc[1]}`.trimEnd() : `${f1(px)} px`;
+function fmtLen(v) {
+  const u = units();
+  return u === null ? `${f1(v)} px` : `${fmt(v)} ${u}`.trimEnd();
 }
 
-function fmtArea(px2) {
-  const sc = scale();
-  if (!sc) return `${f1(px2)} px²`;
-  return sc[1] ? `${fmt(px2 * sc[0] ** 2)} ${sc[1]}²` : fmt(px2 * sc[0] ** 2);
+function fmtArea(v) {
+  const u = units();
+  return u === null ? `${f1(v)} px²` : u ? `${fmt(v)} ${u}²` : fmt(v);
+}
+
+const refs = () => S.shapes.filter(s => s.kind === 'line' && s.known);
+
+// fit the homography to the known-length lines: status message
+function refit() {
+  const rs = refs();
+  S.homog = S.hFit = null;
+  redraw();
+  if (rs.length < MIN_REFS) return `${rs.length}/${MIN_REFS} known lengths for the homography`;
+  let M, res;
+  try {
+    [M, res] = fitPlane(rs.map(s => [s.pts[0], s.pts[1], s.known]), [src.width / 2, src.height / 2], Math.max(src.width, src.height) / 2);
+  } catch (err) {
+    return `homography: ${err.message}`;
+  }
+  S.homog = M;
+  S.hFit = { n: rs.length, rms: Math.sqrt(res.reduce((a, v) => a + v * v, 0) / res.length) };
+  return `homography from ${rs.length} known lengths · rms ${fmtLen(S.hFit.rms)}`;
+}
+
+// ' (known 15.24 Δ+0.01)' for a known-length line; Δ = measured − known once the homography is fitted
+function refTag(s) {
+  if (!s.known) return '';
+  const places = Math.max(0, 3 - Math.floor(Math.log10(s.known)));
+  const d = Number((dist(plane(s.pts[0]), plane(s.pts[1])) - s.known).toFixed(places)) + 0;
+  const delta = S.homog ? ` Δ${d >= 0 ? '+' : ''}${d.toFixed(places)}` : '';
+  return ` (known ${fmt(s.known)}${delta})`;
 }
 
 function axes() {
@@ -327,49 +485,48 @@ function calTag(s) {
   const k = s.kind, cal = s.cal;
   if (k === 'axis') return cal ? `  [${calStr(cal)}]` : '';
   if (!cal || !CAL_KINDS.includes(k)) return '';
-  return `  [${fmt(cal.v0)} → ${fmt(alongValue(s, spanPx(s)))}${cal.cw ? ' cw' : ''} ${unit()}`.trimEnd() + ']';
+  return `  [${fmt(cal.v0)} → ${fmt(alongValue(s, span(s)))}${cal.cw ? ' cw' : ''} ${unit()}`.trimEnd() + ']';
 }
 
 function summary(s) {
-  const k = s.kind, pts = s.pts, L = fmtLen, tag = calTag(s);
+  const k = s.kind, pts = s.pts, L = fmtLen, tag = calTag(s) + refTag(s), Q = pts.map(plane);
   if (k === 'line' || k === 'axis' || (k === 'angle' && pts.length < 3)) {
-    const [a, b] = pts;
+    const [a, b] = Q;
     return `L=${L(dist(a, b))}  Δx=${L(b[0] - a[0])}  Δy=${L(a[1] - b[1])}  θ=${heading(a, b).toFixed(2)}°` + tag;
   }
   if (k === 'angle') {
-    const ang = Math.abs(angleExtent(pts)[1]);
+    const ang = Math.abs(angleExtent(Q)[1]);
     return `${ang.toFixed(3)}°  (reflex ${(360 - ang).toFixed(3)}°)`;
   }
   if (k === 'poly' && pts.length >= 3) {
-    return `A=${fmtArea(shoelace(pts))}  P=${L(polyLen([...pts, pts[0]]))}  n=${pts.length}` + tag;
+    return `A=${fmtArea(shoelace(Q))}  P=${L(plen(pts, true))}  n=${pts.length}` + tag;
   }
-  if (k === 'path' || k === 'poly') return `L=${L(polyLen(pts))}  segments=${pts.length - 1}` + tag;
+  if (k === 'path' || k === 'poly') return `L=${L(plen(pts))}  segments=${pts.length - 1}` + tag;
   if (k === 'circle') {
-    const r = dist(pts[0], pts[1]);
+    const r = span(s);
     return `r=${L(r)}  d=${L(2 * r)}  A=${fmtArea(Math.PI * r * r)}  C=${L(2 * Math.PI * r)}`
-      + `  θ₀=${heading(pts[0], pts[1]).toFixed(2)}°` + tag;
+      + `  θ₀=${heading(Q[0], Q[1]).toFixed(2)}°` + tag;
   }
   const d = toData(pts[0]), px = `px ${f1(pts[0][0])}, ${f1(pts[0][1])}`;
   return d ? `x=${fmt(d[0])}  y=${fmt(d[1])}  (${px})` : px;
 }
 
 function shortLabel(s) {
-  const k = s.kind, pts = s.pts, ref = s === S.scaleSrc ? ' (ref)' : '';
-  if (k === 'line') return fmtLen(dist(pts[0], pts[1])) + ref;
+  const k = s.kind, pts = s.pts, ref = s === S.scaleSrc ? ' (ref)' : '', Q = pts.map(plane);
+  if (k === 'line') return fmtLen(dist(Q[0], Q[1])) + ref + refTag(s);
   if (k === 'axis') return s.axis.toUpperCase() + (s.cal ? '' : ' (not calibrated: c)');
-  if (k === 'angle') return pts.length === 3 ? `${Math.abs(angleExtent(pts)[1]).toFixed(2)}°` : fmtLen(dist(pts[0], pts[1]));
-  if (k === 'poly' && pts.length >= 3) return fmtArea(shoelace(pts)) + ref;
-  if (k === 'path' || k === 'poly') return fmtLen(polyLen(pts)) + ref;
-  if (k === 'circle') return 'r=' + fmtLen(dist(pts[0], pts[1])) + ref;
+  if (k === 'angle') return pts.length === 3 ? `${Math.abs(angleExtent(Q)[1]).toFixed(2)}°` : fmtLen(dist(Q[0], Q[1]));
+  if (k === 'poly' && pts.length >= 3) return fmtArea(shoelace(Q)) + ref;
+  if (k === 'path' || k === 'poly') return fmtLen(plen(pts)) + ref;
+  if (k === 'circle') return 'r=' + fmtLen(span(s)) + ref;
   return `#${indexOf(s)}`;
 }
 
 function shapeDist(s, p) {
-  const pts = s.pts;
-  if (s.kind === 'circle') return Math.abs(dist(pts[0], p) - dist(pts[0], pts[1]));
+  const pts = s.kind === 'circle' ? circlePts(s) : s.pts;
   if (s.kind === 'pt') return dist(pts[0], p);
   const segs = pts.slice(1).map((b, i) => [pts[i], b]);
-  if (s.kind === 'poly') segs.push([pts.at(-1), pts[0]]);
+  if (s.kind === 'poly' || s.kind === 'circle') segs.push([pts.at(-1), pts[0]]);
   return Math.min(...segs.map(([a, b]) => segDist(p, a, b)));
 }
 
@@ -408,9 +565,8 @@ function hitBody(x, y) {
     if (d <= tol) return [s, k === 'angle' ? all(s) : ij];
   }
   for (const s of order) {
-    const pts = s.pts;
-    if ((s.kind === 'poly' && insidePolygon(p, pts))
-        || (s.kind === 'circle' && dist(pts[0], p) <= dist(pts[0], pts[1]) + tol)) return [s, all(s)];
+    if ((s.kind === 'poly' && insidePolygon(p, s.pts))
+        || (s.kind === 'circle' && (insidePolygon(p, circlePts(s)) || shapeDist(s, p) <= tol))) return [s, all(s)];
   }
   return null;
 }
@@ -418,10 +574,10 @@ function hitBody(x, y) {
 function hoverInfo(s, p) {
   const pts = s.pts, cal = s.cal;
   if (s.kind === 'circle') {
-    const ctr = pts[0], R = Math.max(dist(pts[0], pts[1]), 1e-12), r = dist(ctr, p);
-    const edge = Math.abs(r - R) * V.z;
+    const ctr = plane(pts[0]), q = plane(p), R = Math.max(span(s), 1e-12), r = dist(ctr, q);
+    const edge = shapeDist(s, p) * V.z;
     if (r > R && edge > HIT) return null;
-    const theta = mod((heading(ctr, p) - heading(pts[0], pts[1])) * (cal && cal.cw ? -1 : 1), 360);
+    const theta = mod((heading(ctr, q) - heading(ctr, plane(pts[1]))) * (cal && cal.cw ? -1 : 1), 360);
     const val = alongValue(s, r);
     const radial = cal ? `${fmt(val)} ${unit()}` : `r=${fmtLen(r)}`;
     return {
@@ -429,10 +585,11 @@ function hoverInfo(s, p) {
       copy: `${fmt(val)}, ${theta.toFixed(3)}`,
     };
   }
-  const [d, foot, along] = polyFoot(pts, p);
+  const [d, foot, alongPx, i] = polyFoot(pts, p);
   if (d * V.z > HIT) return null;
+  const along = plen(pts.slice(0, i + 1)) + dist(plane(pts[i]), plane(foot));
   if (s.kind === 'axis') {
-    const val = cal ? calValue(cal, along / Math.max(polyLen(pts), 1e-12)) : null;
+    const val = cal ? calValue(cal, alongPx / Math.max(polyLen(pts), 1e-12)) : null;
     const text = cal ? `${fmt(val)} ${cal.unit}`.trimEnd() : fmtLen(along);
     return { d: d * V.z, shape: s, foot, text, copy: cal ? fmt(val) : text };
   }
@@ -507,7 +664,7 @@ function endLabel(at, a, b, text, color) {
 
 function drawShape(s, color = null) {
   const k = s.kind, pts = s.pts;
-  color = color || (s === S.sel ? COL.sel : k === 'axis' ? COL.axis : k === 'pt' ? COL.pt : COL.shape);
+  color = color || (s === S.sel ? COL.sel : k === 'axis' ? COL.axis : k === 'pt' ? COL.pt : s.known ? COL.ref : COL.shape);
   const text = shortLabel(s);
   if (k === 'pt') {
     const [x, y] = c(pts[0]);
@@ -517,10 +674,8 @@ function drawShape(s, color = null) {
     }
     label(x + 6, y - 4, text, color);
   } else if (k === 'circle') {
-    const [cx, cy] = c(pts[0]), r = dist(pts[0], pts[1]) * V.z;
-    for (const [w, col] of [[4, 'black'], [2, color]]) {
-      g.beginPath(); g.arc(cx, cy, r, 0, 2 * Math.PI); g.strokeStyle = col; g.lineWidth = w; g.stroke();
-    }
+    const [cx, cy] = c(pts[0]);
+    polyline(circlePts(s), color, 2, true);
     polyline(pts, color, 1, false, [4, 3]);
     label(cx + 4, cy - 4, text, color);
   } else if (k === 'poly' && pts.length >= 3) {
@@ -545,7 +700,7 @@ function drawShape(s, color = null) {
     label((ax + bx) / 2 + 6, (ay + by) / 2 - 6, text, color);
   }
   if (s.cal && CAL_KINDS.includes(k)) {
-    const v1 = k === 'axis' ? s.cal.v1 : alongValue(s, spanPx(s));
+    const v1 = k === 'axis' ? s.cal.v1 : alongValue(s, span(s));
     endLabel(pts[0], pts[0], pts[1], fmt(s.cal.v0), color);
     endLabel(pts.at(-1), pts.at(-2), pts.at(-1), fmt(v1), color);
   }
@@ -602,12 +757,7 @@ function drawHot() {
     }
     return;
   }
-  if (s.kind === 'circle') {
-    const [cx, cy] = c(pts[0]);
-    g.beginPath(); g.arc(cx, cy, dist(pts[0], pts[1]) * V.z, 0, 2 * Math.PI);
-    g.strokeStyle = COL.hot; g.lineWidth = 3; g.stroke();
-    return;
-  }
+  if (s.kind === 'circle') return polyline(circlePts(s), COL.hot, 3, true);
   const segs = [...Array(n - 1).keys()].map(i => [i, i + 1]).concat(s.kind === 'poly' ? [[n - 1, 0]] : []);
   segs.filter(([i, j]) => idx.includes(i) && idx.includes(j)).forEach(([i, j]) => polyline([pts[i], pts[j]], COL.hot, 3));
 }
@@ -667,7 +817,10 @@ function updateHud() {
   if (S.preview) rows.push(['draw', `${S.preview.kind}  ${summary(S.preview)}`, 'val']);
   else if (S.shapes.includes(S.sel)) rows.push(['sel', `${name(S.sel)}  ${summary(S.sel)}`, 'val']);
   const sc = scale();
-  if (sc) {
+  if (S.homog) {
+    const here = `${fmt(hLocal(S.homog, p))} ${unit()}`.trimEnd();
+    rows.push(['scale', `homography (${S.hFit.n} known lengths, rms ${fmtLen(S.hFit.rms)}): here 1 px = ${here}`, 'val']);
+  } else if (sc) {
     const from = S.shapes.includes(S.scaleSrc) ? `${name(S.scaleSrc)}: ` : '';
     rows.push(['scale', `${from}1 px = ${fmt(sc[0])} ${sc[1]}`, 'val']);
   }
@@ -681,10 +834,12 @@ function updateHud() {
 
 function say(msg) { S.msg = msg; redraw(); }
 
-function startCal(s) {
+function startCal(s, ref = false) {
   if (![...CAL_KINDS, 'poly'].includes(s.kind)) return say('calibration applies to lines, paths, circles and areas');
+  if (ref && s.kind !== 'line') return say('known lengths (homography) apply to lines');
   S.cur = null;
-  S.calflow = { shape: s, steps: calSteps(s.kind), i: 0, answers: {}, prev: calPrevious(s) };
+  const prev = { ...calPrevious(s), ...(ref ? { unit: S.hUnit || units() || '' } : {}) };
+  S.calflow = { shape: s, steps: calSteps(ref ? 'ref' : s.kind), i: 0, answers: {}, prev, ref };
   showCalStep();
 }
 
@@ -701,7 +856,7 @@ function showCalStep(error = '') {
   $('#clabel').classList.toggle('err', !!error);
   $('#chint').textContent = [last ? 'Enter done' : 'Enter next', 'Esc cancel', ...(f.i > 0 ? ['⌫ back'] : [])].join(' · ');
   const input = $('#cinput');
-  input.placeholder = ['v0', 'v1', 'area', 'unit'].includes(key) ? '' : prev || 'no';
+  input.placeholder = ['v0', 'v1', 'area', 'known'].includes(key) ? '' : prev;
   if (!error) input.value = '';
   $('#calbox').hidden = false;
   placeCalbox();
@@ -719,9 +874,14 @@ function calEnter() {
   const f = S.calflow, key = f.steps[f.i][0], s = f.shape;
   let ans;
   try {
-    ans = calAnswer(key, $('#cinput').value.trim(), f.answers, f.prev, s.kind, !!scale());
+    ans = calAnswer(key, $('#cinput').value.trim(), f.answers, f.prev, s.kind, units() !== null);
   } catch (err) {
     return showCalStep(err.message);
+  }
+  if (ans === null && f.ref) {
+    s.known = null;
+    endCal();
+    return say(`${name(s)}: no longer a known length · ${refit()}`);
   }
   if (ans === null) {
     const wasRef = s === S.scaleSrc;
@@ -732,23 +892,29 @@ function calEnter() {
   f.answers[key] = ans;
   if (ans === KEEP) f.steps = f.steps.filter(st => st[0] !== 'unit');
   if (++f.i < f.steps.length) return showCalStep();
-  finishCal(s, f.answers);
+  const msg = finishCal(s, f.answers);
   endCal();
-  say(`${name(s)}: ${summary(s)}`);
+  say(`${name(s)}: ${msg || summary(s)}`);
 }
 
-// apply dialogue answers; any non-axis calibration with a second value sets the image scale
+// apply dialogue answers: status message or null. any non-axis calibration with a second value
+// sets the image scale; a known length refits the homography.
 function finishCal(s, a) {
-  const u = a.unit || (S.scaleK ? S.scaleK[1] : '');
+  const u = a.unit || units() || '';
+  if ('known' in a) {
+    s.known = a.known;
+    S.hUnit = a.unit;
+    return refit();
+  }
   if (s.kind === 'axis') {
     s.cal = { v0: a.v0, v1: a.v1, unit: a.unit, log: a.log, cw: false };
-    return;
+    return null;
   }
   if (s.kind === 'poly') return setScale(s, a.area, u);
   const keep = a.v1 === KEEP;
   const dir = keep ? (s.cal ? s.cal.dir : 1) : Math.sign(a.v1 - a.v0);
   s.cal = { v0: a.v0, dir, cw: !!a.cw };
-  if (!keep) setScale(s, Math.abs(a.v1 - a.v0), u);
+  return keep ? null : setScale(s, Math.abs(a.v1 - a.v0), u);
 }
 
 function clearCal(s) {
@@ -810,6 +976,7 @@ function remove(s) {
   if (s === S.scaleSrc) S.scaleSrc = null;
   S.shapes = S.shapes.filter(x => x !== s);
   if (S.sel === s) S.sel = null;
+  if (s.known) S.msg = refit();
   redraw();
 }
 
@@ -1001,6 +1168,11 @@ async function capture(live) {
   tick();
 }
 
+function knownSelected() {
+  if (S.shapes.includes(S.sel)) startCal(S.sel, true);
+  else say('select a line to give it a known length (pan tool, click it)');
+}
+
 function toggleLive() {
   if (S.live) { stopStream(); say('frozen'); } else capture(true);
 }
@@ -1072,6 +1244,7 @@ window.addEventListener('mouseup', e => {
   S.drag = null;
   if (d) {
     if (d.kind === 'pan' && d.select && !d.moved) S.sel = nearest(e.clientX, e.clientY);
+    if ((d.kind === 'handle' || d.kind === 'move') && d.shape.known) S.msg = refit();
     return redraw();
   }
   if (e.button === 0 && e.target === cv && S.cur && S.press
@@ -1109,11 +1282,11 @@ cv.addEventListener('wheel', e => {
 }, { passive: false });
 
 const ACTIONS = {
-  Escape: escape, Enter: enter, c: () => S.sel && startCal(S.sel),
+  Escape: escape, Enter: enter, c: () => S.sel && startCal(S.sel), h: knownSelected,
   Delete: () => S.sel && remove(S.sel), Backspace: backspace, u: undo,
   y: copyReadout, Y: copyPoints, E: copyReport, P: savePng,
   m: () => { S.loupe = !S.loupe; redraw(); }, x: () => { S.cross = !S.cross; syncCursor(); redraw(); },
-  h: () => { $('#hud').hidden = !$('#hud').hidden; }, '?': () => { $('#help').hidden = !$('#help').hidden; },
+  H: () => { $('#hud').hidden = !$('#hud').hidden; }, '?': () => { $('#help').hidden = !$('#help').hidden; },
   r: resetView, '+': () => zoomAt(...S.mouse, 1.25), '=': () => zoomAt(...S.mouse, 1.25),
   '-': () => zoomAt(...S.mouse, 0.8), w: () => capture(false), f: toggleLive, i: () => $('#file').click(),
 };
@@ -1169,7 +1342,10 @@ for (const [tool, key, text] of TOOLS) {
 const calBtn = Object.assign(document.createElement('button'), { innerHTML: '<kbd>c</kbd> Calibrate', tabIndex: -1 });
 calBtn.addEventListener('mousedown', e => e.preventDefault());
 calBtn.addEventListener('click', () => (S.sel ? startCal(S.sel) : say('select a shape to calibrate (pan tool, click it)')));
-$('#sources').append(calBtn);
+const knownBtn = Object.assign(document.createElement('button'), { innerHTML: '<kbd>h</kbd> Homography', tabIndex: -1 });
+knownBtn.addEventListener('mousedown', e => e.preventDefault());
+knownBtn.addEventListener('click', knownSelected);
+$('#sources').append(calBtn, knownBtn);
 const SOURCE_ACTIONS = { live: toggleLive, open: () => $('#file').click(),
                          report: copyReport, png: savePng };
 document.querySelectorAll('#sources button').forEach(b => {
@@ -1197,6 +1373,7 @@ setTool('line');
 syncCursor();
 
 window.pickleruler = { S, get V() { return V; }, im, c, summary, shortLabel, scale, toData, report, setImage, startCal, hotPart,
+                       applyH, plane, span, circlePts, refs, units, remove,
                        calEnter, calBack, endCal, setTool, redraw, render };
 </script>
 </body>

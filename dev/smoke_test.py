@@ -123,6 +123,9 @@ def steps():
     check('blank point 2 keeps scale', r.scale()[0], 0.1)
     same('reference unchanged', r.scale_src is line, True)
     check('offset line: start value + scaled distance', float(hover((250, 582))['copy']), 115)
+    hover((250, 553))
+    clicks((250, 553), (300, 583))
+    same('shape points land on hover snap points', r.shapes.pop()['pts'], [(250.0, 550.0), (300.0, 580.0)])
 
     r.set_tool('poly')
     clicks((200, 200), (300, 200), (300, 300))
@@ -212,9 +215,58 @@ def steps():
     check('drag inside circle moves centre', circle['pts'][0][0], 620)
     check('drag inside circle keeps radius', pr.dist(*circle['pts']), 50)
 
+    homography_steps()
     r.on_key(types.SimpleNamespace(keysym='question', state=0))
     r.zoom_at(*r.c((600, 280)), 1.25)
     r.root.update()
+
+
+G = [[6, 1, 150], [0.5, 5, 100], [0.002, 0.003, 1]]
+SEGS = [((0, 0), (100, 0)), ((0, 0), (0, 80)), ((100, 0), (100, 80)), ((0, 80), (100, 80)),
+        ((0, 0), (100, 80)), ((20, 10), (30, 70))]
+
+
+def board(q):
+    """Board mm → image px under the synthetic perspective G."""
+    return pr.apply_h(G, q)
+
+
+def homography_steps():
+    r.shapes.clear()
+    r.sel, r.scale_k, r.scale_src = None, None, None
+    r.set_tool('line')
+    clicks(board((10, 40)), board((90, 40)))
+    probe = r.shapes[-1]
+    for n, (a, b) in enumerate(SEGS):
+        clicks(board(a), board(b))
+        r.on_key(types.SimpleNamespace(keysym='h', state=0))
+        values(f'{pr.dist(a, b):.12g}', 'mm' if n == 0 else '')
+        same(f'{n + 1} known lengths: homography fitted', r.homog is not None, n + 1 >= 5)
+    same('known length label', r.short(r.shapes[1]), '100 mm (known 100 Δ+0.0)')
+    check('perspective line measures true length', r.span(probe), 80)
+    same('probe label', r.short(probe), '80 mm')
+    r.set_tool('angle')
+    clicks(board((90, 30)), board((60, 30)), board((60, 60)))
+    same('protractor gives the board angle', r.short(r.shapes[-1]), '90.00°')
+    r.set_tool('poly')
+    clicks(board((30, 20)), board((70, 20)), board((70, 50)))
+    r.on_right(E((0, 0)))
+    check('area on the board', pr.shoelace([r.plane(p) for p in r.shapes[-1]['pts']]), 600)
+    r.set_tool('circle')
+    clicks(board((50, 65)), board((58, 65)))
+    circle = r.shapes[-1]
+    check('circle radius on the board', r.span(circle), 8)
+    check('ellipse outline lies on the board circle',
+          max(abs(pr.dist(r.plane(p), r.plane(circle['pts'][0])) - 8) for p in r.circle_pts(circle)), 0, tol=1e-6)
+    h = hover(board((50, 73)))
+    check('hover on ellipse edge: radius', float(h['copy'].split(',')[0]), 8, tol=1e-3)
+    check('hover on ellipse edge: angle', float(h['copy'].split(',')[1]), 270, tol=1e-2)
+    refs = r.refs()
+    r.delete(refs[-1])
+    same('5 known lengths keep the homography', r.homog is not None, True)
+    r.delete(refs[-2])
+    same('4 known lengths drop it', r.homog, None)
+    same('back to pixels', r.units(), None)
 
 
 def finish():

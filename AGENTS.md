@@ -17,6 +17,8 @@ Screen ruler / protractor / area meter / plot digitizer. Two independent impleme
 - One image scale `scale_k = (units/px, unit)`, fixed when any line/path/circle/area is calibrated with a
   second value (`scale_src` = that shape). Other shapes' `cal = {v0, dir, cw}` is just a start offset.
   Digitizer axes are independent: `cal = {v0, v1, log, unit}` via `cal_value`. Hover readouts: `hover_info`.
+- Measurements go through `plane(p)` (homography `homog` if ≥5 lines have `known` lengths, else `diag(k, k)`);
+  `fmt_len`/`fmt_area` take plane units. `fit_plane` (LM, module level) ↔ JS `fitPlane`; `refit()` after changes.
 
 ## Testing
 - `python3 dev/smoke_test.py [shot.png]`: drives the app on a synthetic plot on the live X display (no Xvfb);

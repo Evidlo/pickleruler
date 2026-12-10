@@ -2,6 +2,25 @@
 
 Newest first.
 
+## 2026-10-30 — homography from known lengths (0.0.9, both versions)
+- `h` on a selected line gives it a known length (dialog: known length, units; units default to the last
+  ones). Known-length lines are orange and labelled `(known 15.24 Δ+0.01)`; Δ = measured − known once fitted.
+- ≥5 known lengths → `fit_plane`: LM over 5 unknowns (scale, 2 affine, 2 projective; rotation/translation
+  don't affect lengths), 9 starts for (g, h), rejects clustered/parallel sets via the normalised JᵀJ pivot.
+  Refit on set/clear of a known length, delete/undo of one, and drag release of one. <5 → back to scale/px.
+- No image warp (user decision over rectifying): every measurement maps points through `plane(p)`
+  (`plane_matrix` = homography, else uniform `diag(k, k)`, else identity). Straight-edged results (length,
+  path, area, protractor angle, hover distance along) are exact on the plane.
+- Circles are circles on the plane: drawn as the mapped outline (`circle_pts`, sampled ellipse), radius/θ/hit
+  tests on the plane. Pre-drawn circles become ellipses when the homography appears.
+- Calibrating a line/area with a second value while a homography exists rescales the known lengths.
+- HUD scale row: `homography (n known lengths, rms …): here 1 px = …` (local scale at the cursor).
+- Hide panel moved `h` → `H`. `h Homography` button next to Calibrate.
+- Tests: synthetic perspective board in both suites (lengths, angle, area, ellipse circle, hover, drop at <5).
+  Web clicks round to whole px, so the harness snaps shapes to exact points after clicking.
+- Not done: Δx/Δy/θ are in the fitted plane frame (roughly image-aligned, arbitrary rotation); protractor
+  arc and Shift-45° snap are still image-space visuals. With exactly 5 lengths the fit is exact (no check).
+
 ## 2026-09-28 — every drawn point snaps (0.0.8, both versions)
 - Hover dot now also shows while a shape is in progress, and every point snaps to it (line end, path/area
   vertices, angle arms, circle edge); preview follows. Hover snap wins over Shift 45°.
@@ -137,5 +156,5 @@ Newest first.
 - Persist shapes/calibration between launches; export an annotated PNG (done in web as `P`).
 - Web welcome screen: 3 example thumbnails (distance on a plot, area on a map, angle on architecture);
   plan: user captures with `maim -s`, `embed_examples.py` inlines them as WebP data URIs. Not started.
-- Perspective reference for photos: 4-corner known rectangle → homography, measure anywhere on that plane.
+- Homography: affine fallback (3 lengths) when perspective is weak; show per-ref residual list in the HUD.
 - Web: popup window that can live on another i3 workspace to capture windows there.

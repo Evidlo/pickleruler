@@ -15,6 +15,7 @@ import argparse
 import math
 import re
 import shutil
+import statistics
 import subprocess
 import sys
 import time
@@ -23,7 +24,7 @@ import tkinter.font as tkfont
 
 from PIL import Image, ImageGrab, ImageTk
 
-VERSION = '0.0.8'
+VERSION = '0.0.9'
 NEED = {'line': 2, 'axis': 2, 'angle': 3, 'circle': 2, 'pt': 1, 'poly': 0, 'path': 0}
 TOOLS = [
     ('pan', 'v', 'Pan'),
@@ -36,7 +37,7 @@ TOOLS = [
 ]
 HINTS = {
     'pan': 'drag handle: reshape · drag edge: move it · drag inside area/circle: move all · {c} calibrates',
-    'line': 'click-click or drag · {Shift} snaps 45° · {c} calibrates start/end values',
+    'line': 'click-click or drag · {Shift} snaps 45° · {c} calibrates start/end values · {h} known length (homography)',
     'angle': 'click arm end, vertex, other arm end',
     'poly': 'click vertices · {right-click}/{Enter}/{double-click} closes · {c} calibrates known area',
     'path': 'click vertices · {right-click}/{Enter}/{double-click} ends · {c} calibrates start/end values',
@@ -44,6 +45,8 @@ HINTS = {
 }
 HELP = [
     ('tools', '{v} pan/select  {l} line  {p} protractor  {a} area  {t} path  {o} circle  {d} digitize'),
+    ('plane', '{h} on a line: known length · ≥5 spread over one flat plane, varied directions → homography'),
+    ('', 'all measurements then follow that plane\'s perspective (circles drawn as ellipses)'),
     ('mouse', 'scroll zoom · left-drag pans (pan tool) · middle-drag pans (any tool)'),
     ('', '{Shift} snaps 45° · {right-click}/{Enter}/{double-click} finishes area/path'),
     ('calib', '{c}/{right-click} calibrate step by step at the point · {Enter} next · {Esc} cancel'),
@@ -53,13 +56,13 @@ HELP = [
     ('hover', 'line: value · path: distance along · circle: angle from centre→edge, radius'),
     ('edit', 'pan tool: drag handle reshapes · drag edge moves it · drag inside area/circle moves all'),
     ('', '{Del} delete · {u} undo'),
-    ('view', '{m} loupe · {x} crosshair · {r} reset view · {h} hide panel · {?} help'),
+    ('view', '{m} loupe · {x} crosshair · {r} reset view · {H} hide panel · {?} help'),
     ('output', '{y} copy readout · {Y} copy points CSV · {q} quit + print · {Esc} back'),
 ]
 CAL_KINDS = ('line', 'axis', 'path', 'circle')
 HUD = dict(bg='#111111', fg='#e8e8e8', head='#6f8599', key='#ffd866', dim='#a8b4c0', msg='#8fd18f',
            btn='#262626', btn_hover='#333333', btn_on='#4a4a1a', sep='#333333', title='#2b2b2b')
-COL = dict(shape='#ffd400', sel='#00e5ff', preview='#ff4fd8', axis='#7cfc00',
+COL = dict(shape='#ffd400', sel='#00e5ff', preview='#ff4fd8', axis='#7cfc00', ref='#ff9f1a',
            pt='#ff5c5c', cross='#b0b0b0', value='#ffffff', hot='#ffffff')
 FONT = 'TkFixedFont'
 HIT = 8
@@ -101,12 +104,12 @@ def polyline_len(pts):
 
 
 def polyline_foot(pts, p):
-    """Nearest point on a polyline: (distance, foot, arc length from start)."""
+    """Nearest point on a polyline: (distance, foot, arc length from start, segment index)."""
     best, s0 = None, 0.0
-    for a, b in zip(pts, pts[1:]):
+    for i, (a, b) in enumerate(zip(pts, pts[1:])):
         t = min(1.0, max(0.0, seg_param(p, a, b)))
         f = lerp(a, b, t)
-        cand = (dist(p, f), f, s0 + t * dist(a, b))
+        cand = (dist(p, f), f, s0 + t * dist(a, b), i)
         best = cand if best is None or cand[0] < best[0] else best
         s0 += dist(a, b)
     return best
@@ -133,6 +136,8 @@ def cal_steps(kind):
     """(key, prompt) for each step of the calibration dialogue."""
     if kind == 'poly':
         return [('area', 'known area'), ('unit', 'units')]
+    if kind == 'ref':
+        return [('known', 'known length'), ('unit', 'units')]
     a, b = ('centre', 'edge') if kind == 'circle' else ('point 1', 'point 2')
     extra = {'axis': [('log', 'log scale?')], 'circle': [('cw', 'clockwise?')]}.get(kind, [])
     return [('v0', f'calibrate {a}'), ('v1', f'calibrate {b}'), ('unit', 'units')] + extra
@@ -153,7 +158,7 @@ def cal_answer(key, text, answers, prev, kind, scaled):
         return KEEP
     if key == 'v1' and not text:
         raise ValueError('needs a value (no scale set yet)')
-    if key in ('v0', 'v1', 'area'):
+    if key in ('v0', 'v1', 'area', 'known'):
         if not text:
             return None
         try:
@@ -162,11 +167,11 @@ def cal_answer(key, text, answers, prev, kind, scaled):
             raise ValueError('not a number') from None
         if key == 'v1' and v == answers['v0']:
             raise ValueError('must differ from the first value')
-        if key == 'area' and v <= 0:
-            raise ValueError('area must be positive')
+        if key in ('area', 'known') and v <= 0:
+            raise ValueError(f"{'area' if key == 'area' else 'length'} must be positive")
         return v
     if key == 'unit':
-        return re.sub(r'(\^2|²)$', '', text)
+        return re.sub(r'(\^2|²)$', '', text or prev.get('unit', ''))
     t = (text or prev.get(key, 'no')).lower()
     if t not in ('y', 'yes', 'n', 'no'):
         raise ValueError('answer yes or no')
@@ -177,7 +182,7 @@ def cal_answer(key, text, answers, prev, kind, scaled):
 
 
 def span_px(s):
-    """Length that a shape's end value sits at: radius for circles, path length otherwise."""
+    """Image-px length that a shape's end value sits at: radius for circles, path length otherwise."""
     return dist(*s['pts']) if s['kind'] == 'circle' else polyline_len(s['pts'])
 
 
@@ -199,6 +204,123 @@ def angle_extent(pts):
     return start, (heading(v, b) - start + 180) % 360 - 180
 
 
+MIN_REFS = 5
+CIRCLE_N = 96
+
+
+def mat_mul(A, B):
+    return [[sum(A[i][k] * B[k][j] for k in range(3)) for j in range(3)] for i in range(3)]
+
+
+def mat_inv(M):
+    (a, b, c), (d, e, f), (g, h, k) = M
+    adj = [[e * k - f * h, c * h - b * k, b * f - c * e],
+           [f * g - d * k, a * k - c * g, c * d - a * f],
+           [d * h - e * g, b * g - a * h, a * e - b * d]]
+    det = a * adj[0][0] + b * adj[1][0] + c * adj[2][0]
+    return [[v / det for v in row] for row in adj]
+
+
+def apply_h(M, p):
+    x, y = p
+    w = M[2][0] * x + M[2][1] * y + M[2][2]
+    return ((M[0][0] * x + M[0][1] * y + M[0][2]) / w, (M[1][0] * x + M[1][1] * y + M[1][2]) / w)
+
+
+def h_weight(M, p):
+    return M[2][0] * p[0] + M[2][1] * p[1] + M[2][2]
+
+
+def h_local(M, p, e=0.5):
+    """Local length scale of map M at p: √|det J|."""
+    ax, bx = apply_h(M, (p[0] - e, p[1])), apply_h(M, (p[0] + e, p[1]))
+    ay, by = apply_h(M, (p[0], p[1] - e)), apply_h(M, (p[0], p[1] + e))
+    return math.sqrt(abs((bx[0] - ax[0]) * (by[1] - ay[1]) - (bx[1] - ax[1]) * (by[0] - ay[0]))) / (2 * e)
+
+
+def solve(A, b):
+    """Gaussian elimination with partial pivoting: (x, smallest |pivot|)."""
+    n = len(b)
+    M = [list(row) + [v] for row, v in zip(A, b)]
+    small = math.inf
+    for i in range(n):
+        p = max(range(i, n), key=lambda r: abs(M[r][i]))
+        M[i], M[p] = M[p], M[i]
+        piv = M[i][i] or 1e-300
+        small = min(small, abs(piv))
+        for r in range(i + 1, n):
+            f = M[r][i] / piv
+            M[r] = [a - f * c for a, c in zip(M[r], M[i])]
+    x = [0.0] * n
+    for i in reversed(range(n)):
+        x[i] = (M[i][n] - sum(M[i][j] * x[j] for j in range(i + 1, n))) / (M[i][i] or 1e-300)
+    return x, small
+
+
+def lm(res, th, iters=200):
+    """Levenberg–Marquardt on residual function res: (params, cost, JᵀJ)."""
+    n = len(th)
+    r = res(th)
+    cost, lam, A = sum(v * v for v in r), 1e-3, None
+    for _ in range(iters):
+        J = []
+        for j in range(n):
+            step = 1e-7 * max(1.0, abs(th[j]))
+            t2 = list(th)
+            t2[j] += step
+            J.append([(a - b) / step for a, b in zip(res(t2), r)])
+        A = [[sum(a * b for a, b in zip(J[i], J[j])) for j in range(n)] for i in range(n)]
+        grad = [-sum(a * b for a, b in zip(J[i], r)) for i in range(n)]
+        delta, _ = solve([[A[i][j] + (lam * A[i][i] if i == j else 0.0) for j in range(n)] for i in range(n)], grad)
+        new = [a + d for a, d in zip(th, delta)]
+        rn = res(new)
+        cn = sum(v * v for v in rn)
+        if cn < cost:
+            done = cost - cn <= 1e-14 * cost
+            th, r, cost, lam = new, rn, cn, lam / 3
+            if done or cost < 1e-24:
+                break
+        else:
+            lam *= 4
+            if lam > 1e12:
+                break
+    return th, cost, A
+
+
+def plane_matrix(th, c, L):
+    """Image px → plane units: normalise by (c, L), projective (g, h), then upper-triangular K."""
+    k1, k2, k3, g, h = th
+    N = [[1 / L, 0.0, -c[0] / L], [0.0, 1 / L, -c[1] / L], [0.0, 0.0, 1.0]]
+    P = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [g, h, 1.0]]
+    K = [[k1, k2, 0.0], [0.0, k3, 0.0], [0.0, 0.0, 1.0]]
+    return mat_mul(K, mat_mul(P, N))
+
+
+def fit_plane(refs, c, L):
+    """Homography (up to a rigid motion) from segments [(a, b, known length)]: (image → plane matrix, residuals).
+    5 unknowns: scale, 2 affine, 2 projective."""
+    if len(refs) < MIN_REFS:
+        raise ValueError(f'needs {MIN_REFS} known lengths')
+    ends = [p for a, b, _ in refs for p in (a, b)]
+
+    def res(th):
+        M = plane_matrix(th, c, L)
+        if min(h_weight(M, p) for p in ends) <= 1e-9:
+            return [1e30] * len(refs)
+        return [dist(apply_h(M, a), apply_h(M, b)) - v for a, b, v in refs]
+
+    k0 = statistics.median(v * L / max(dist(a, b), 1e-12) for a, b, v in refs)
+    fits = [lm(res, [k0, 0.0, k0, g, h]) for g in (0.0, 0.3, -0.3) for h in (0.0, 0.3, -0.3)]
+    th, cost, A = min(fits, key=lambda f: f[1])
+    d = [1 / math.sqrt(max(A[i][i], 1e-300)) for i in range(5)]
+    _, small = solve([[A[i][j] * d[i] * d[j] for j in range(5)] for i in range(5)], [0.0] * 5)
+    if small < 1e-9 or cost >= 1e29:
+        raise ValueError('lengths too clustered or parallel: spread them out in varied directions')
+    k1, k2, k3, g, h = th
+    th = [abs(k1), math.copysign(1, k1) * k2, abs(k3), g, h]
+    return plane_matrix(th, c, L), res(th)
+
+
 def copy_to_clipboard(root, text):
     tool = shutil.which('xclip')
     if tool:
@@ -217,6 +339,7 @@ class Ruler:
         self.view_touched = False
         self.shapes, self.cur, self.sel = [], None, None
         self.scale_k, self.scale_src = None, None
+        self.homog, self.h_fit, self.h_unit = None, None, ''
         self.mouse, self.shift = (0, 0), False
         self.drag, self.press = None, None
         self.hover = None
@@ -245,7 +368,7 @@ class Ruler:
         self.bold = tkfont.nametofont(FONT).copy()
         self.bold.configure(weight='bold')
         self.hud = tk.Frame(self.root, bg=bg, highlightthickness=1, highlightbackground='#555')
-        title = tk.Label(self.hud, text=f' pickleruler {VERSION}   ·  ? help  ·  h hide  ·  drag to move', bg=HUD['title'], fg='#dddddd', font=self.bold,
+        title = tk.Label(self.hud, text=f' pickleruler {VERSION}   ·  ? help  ·  H hide  ·  drag to move', bg=HUD['title'], fg='#dddddd', font=self.bold,
                          anchor='w', cursor='fleur')
         title.pack(fill='x')
         title.bind('<ButtonPress-1>', self.hud_press)
@@ -255,14 +378,15 @@ class Ruler:
         bar2 = tk.Frame(self.hud, bg=bg)
         bar2.pack(fill='x', padx=3, pady=3)
         self.buttons = {}
-        for name, key, text in TOOLS + [('calibrate', 'c', 'Calibrate')]:
-            f = tk.Frame(bar2 if name == 'calibrate' else bar, bg=HUD['btn'], cursor='hand2')
+        actions = {'calibrate': self.calibrate_selected, 'homography': self.known_selected}
+        for name, key, text in TOOLS + [('calibrate', 'c', 'Calibrate'), ('homography', 'h', 'Homography')]:
+            f = tk.Frame(bar2 if name in actions else bar, bg=HUD['btn'], cursor='hand2')
             f.pack(side='left', padx=1)
             kl = tk.Label(f, text=key, font=self.bold, bg=HUD['btn'], fg=HUD['key'], padx=3)
             nl = tk.Label(f, text=text, font=FONT, bg=HUD['btn'], fg=HUD['fg'], padx=0)
             kl.pack(side='left')
             nl.pack(side='left', padx=(0, 5))
-            act = (lambda e: self.calibrate_selected()) if name == 'calibrate' else (lambda e, n=name: self.set_tool(n))
+            act = (lambda e, n=name: actions[n]()) if name in actions else (lambda e, n=name: self.set_tool(n))
             for w in (f, kl, nl):
                 w.bind('<Button-1>', act)
                 w.bind('<Enter>', lambda e, n=name: self.paint_button(n, hover=True))
@@ -385,29 +509,91 @@ class Ruler:
         return self.scale_k
 
     def set_scale(self, s, value, unit):
-        """Fix the image scale from shape s having known length (or area, for polygons) `value`."""
+        """Fix the image scale from shape s having known length (or area, for polygons) `value`.
+        With a homography, rescales the known lengths instead so s measures `value`: returns the refit message."""
         pts = s['pts']
         k = math.sqrt(value / max(shoelace(pts), 1e-12)) if s['kind'] == 'poly' else value / max(span_px(s), 1e-12)
         self.scale_k, self.scale_src = (k, unit), s
+        if not self.homog:
+            return None
+        Q = [self.plane(p) for p in pts]
+        f = math.sqrt(value / max(shoelace(Q), 1e-12)) if s['kind'] == 'poly' else value / max(self.span(s), 1e-12)
+        for r in self.refs():
+            r['known'] *= f
+        self.h_unit = unit
+        return 'known lengths rescaled · ' + self.refit()
+
+    def plane_matrix(self):
+        """Image px → measuring units: the homography, else the uniform scale."""
+        k = (self.scale_k or (1.0,))[0]
+        return self.homog or [[k, 0.0, 0.0], [0.0, k, 0.0], [0.0, 0.0, 1.0]]
+
+    def plane(self, p):
+        return apply_h(self.plane_matrix(), p)
+
+    def plen(self, pts, closed=False):
+        return polyline_len([self.plane(p) for p in pts + pts[:1] * closed])
+
+    def span(self, s):
+        """Length that a shape's end value sits at, in units: radius for circles, path length otherwise."""
+        pts = s['pts']
+        return dist(self.plane(pts[0]), self.plane(pts[1])) if s['kind'] == 'circle' else self.plen(pts)
+
+    def circle_pts(self, s):
+        """Image outline of a circle that is round on the measuring plane."""
+        (cx, cy), R = self.plane(s['pts'][0]), self.span(s)
+        inv = mat_inv(self.plane_matrix())
+        return [apply_h(inv, (cx + R * math.cos(a), cy + R * math.sin(a)))
+                for a in (2 * math.pi * i / CIRCLE_N for i in range(CIRCLE_N))]
+
+    def units(self):
+        """Unit name of the measuring plane ('' allowed), or None for pixels."""
+        return self.h_unit if self.homog else self.scale_k[1] if self.scale_k else None
 
     def unit(self):
-        sc = self.scale()
-        return sc[1] if sc else 'px'
+        u = self.units()
+        return 'px' if u is None else u
 
-    def along_value(self, s, px):
-        """Value at px along a line/path (or radius of a circle): its start offset plus scaled distance."""
+    def along_value(self, s, d):
+        """Value at distance d (units) along a line/path (or radius of a circle): its start offset plus d."""
         cal = s.get('cal') or dict(v0=0.0, dir=1)
-        return cal['v0'] + cal['dir'] * px * (self.scale() or (1.0,))[0]
+        return cal['v0'] + cal['dir'] * d
 
-    def fmt_len(self, px):
-        sc = self.scale()
-        return f'{fmt(px * sc[0])} {sc[1]}'.rstrip() if sc else f'{px:.1f} px'
+    def fmt_len(self, v):
+        u = self.units()
+        return f'{v:.1f} px' if u is None else f'{fmt(v)} {u}'.rstrip()
 
-    def fmt_area(self, px2):
-        sc = self.scale()
-        if sc is None:
-            return f'{px2:.1f} px²'
-        return f'{fmt(px2 * sc[0] ** 2)} {sc[1]}²' if sc[1] else fmt(px2 * sc[0] ** 2)
+    def fmt_area(self, v):
+        u = self.units()
+        return f'{v:.1f} px²' if u is None else f'{fmt(v)} {u}²' if u else fmt(v)
+
+    def refs(self):
+        return [s for s in self.shapes if s['kind'] == 'line' and s.get('known')]
+
+    def refit(self):
+        """Fit the homography to the known-length lines: status message."""
+        refs, self.homog, self.h_fit = self.refs(), None, None
+        self.redraw()
+        if len(refs) < MIN_REFS:
+            return f'{len(refs)}/{MIN_REFS} known lengths for the homography'
+        W, H = self.img.size
+        try:
+            M, res = fit_plane([(s['pts'][0], s['pts'][1], s['known']) for s in refs], (W / 2, H / 2), max(W, H) / 2)
+        except ValueError as err:
+            return f'homography: {err}'
+        self.homog = M
+        self.h_fit = dict(n=len(refs), rms=math.sqrt(sum(v * v for v in res) / len(res)))
+        return f"homography from {len(refs)} known lengths · rms {self.fmt_len(self.h_fit['rms'])}"
+
+    def ref_tag(self, s):
+        """' (known 15.24 Δ+0.01)' for a known-length line; Δ = measured − known once the homography is fitted."""
+        if not s.get('known'):
+            return ''
+        a, b = s['pts']
+        places = max(0, 3 - math.floor(math.log10(s['known'])))
+        d = round(dist(self.plane(a), self.plane(b)) - s['known'], places) + 0.0
+        delta = f' Δ{d:+.{places}f}' if self.homog else ''
+        return f" (known {fmt(s['known'])}{delta})"
 
     def axes(self):
         ax = {s['axis']: s for s in self.shapes if s['kind'] == 'axis' and s['cal']}
@@ -446,26 +632,27 @@ class Ruler:
             return f'  [{cal_str(cal)}]' if cal else ''
         if not cal or k not in CAL_KINDS:
             return ''
-        end = self.along_value(s, span_px(s))
+        end = self.along_value(s, self.span(s))
         return f"  [{fmt(cal['v0'])} → {fmt(end)}{' cw' * cal['cw']} {self.unit()}".rstrip() + ']'
 
     def summary(self, s):
         k, pts = s['kind'], s['pts']
-        L, tag = self.fmt_len, self.cal_tag(s)
+        L, tag = self.fmt_len, self.cal_tag(s) + self.ref_tag(s)
+        Q = [self.plane(p) for p in pts]
         if k in ('line', 'axis') or (k == 'angle' and len(pts) < 3):
-            a, b = pts[0], pts[1]
+            a, b = Q[0], Q[1]
             return f'L={L(dist(a, b))}  Δx={L(b[0] - a[0])}  Δy={L(a[1] - b[1])}  θ={heading(a, b):.2f}°' + tag
         if k == 'angle':
-            ang = abs(angle_extent(pts)[1])
+            ang = abs(angle_extent(Q)[1])
             return f'{ang:.3f}°  (reflex {360 - ang:.3f}°)'
         if k == 'poly' and len(pts) >= 3:
-            return f'A={self.fmt_area(shoelace(pts))}  P={L(polyline_len(pts + pts[:1]))}  n={len(pts)}' + tag
+            return f'A={self.fmt_area(shoelace(Q))}  P={L(self.plen(pts, closed=True))}  n={len(pts)}' + tag
         if k in ('path', 'poly'):
-            return f'L={L(polyline_len(pts))}  segments={len(pts) - 1}' + tag
+            return f'L={L(self.plen(pts))}  segments={len(pts) - 1}' + tag
         if k == 'circle':
-            r = dist(*pts)
+            r = self.span(s)
             return (f'r={L(r)}  d={L(2 * r)}  A={self.fmt_area(math.pi * r * r)}  C={L(2 * math.pi * r)}'
-                    f'  θ₀={heading(*pts):.2f}°' + tag)
+                    f'  θ₀={heading(*Q):.2f}°' + tag)
         d = self.to_data(pts[0])
         px = f'px {pts[0][0]:.1f}, {pts[0][1]:.1f}'
         return f'x={fmt(d[0])}  y={fmt(d[1])}  ({px})' if d else px
@@ -473,27 +660,26 @@ class Ruler:
     def short(self, s):
         k, pts = s['kind'], s['pts']
         ref = ' (ref)' if s is self.scale_src else ''
+        Q = [self.plane(p) for p in pts]
         if k == 'line':
-            return self.fmt_len(dist(*pts)) + ref
+            return self.fmt_len(dist(*Q)) + ref + self.ref_tag(s)
         if k == 'axis':
             return s['axis'].upper() + ('' if s['cal'] else ' (not calibrated: c)')
         if k == 'angle':
-            return f'{abs(angle_extent(pts)[1]):.2f}°' if len(pts) == 3 else self.fmt_len(dist(*pts[:2]))
+            return f'{abs(angle_extent(Q)[1]):.2f}°' if len(pts) == 3 else self.fmt_len(dist(*Q[:2]))
         if k == 'poly' and len(pts) >= 3:
-            return self.fmt_area(shoelace(pts)) + ref
+            return self.fmt_area(shoelace(Q)) + ref
         if k in ('path', 'poly'):
-            return self.fmt_len(polyline_len(pts)) + ref
+            return self.fmt_len(self.plen(pts)) + ref
         if k == 'circle':
-            return 'r=' + self.fmt_len(dist(*pts)) + ref
+            return 'r=' + self.fmt_len(self.span(s)) + ref
         return f'#{self.index_of(s)}'
 
     def shape_dist(self, s, p):
-        pts = s['pts']
-        if s['kind'] == 'circle':
-            return abs(dist(pts[0], p) - dist(*pts))
+        pts = self.circle_pts(s) if s['kind'] == 'circle' else s['pts']
         if s['kind'] == 'pt':
             return dist(pts[0], p)
-        segs = list(zip(pts, pts[1:])) + ([(pts[-1], pts[0])] if s['kind'] == 'poly' else [])
+        segs = list(zip(pts, pts[1:])) + ([(pts[-1], pts[0])] if s['kind'] in ('poly', 'circle') else [])
         return min(seg_dist(p, a, b) for a, b in segs)
 
     def nearest(self, x, y):
@@ -527,7 +713,7 @@ class Ruler:
         for s in order:
             pts = s['pts']
             if (s['kind'] == 'poly' and inside_polygon(p, pts)
-                    or s['kind'] == 'circle' and dist(pts[0], p) <= dist(*pts) + tol):
+                    or s['kind'] == 'circle' and (inside_polygon(p, self.circle_pts(s)) or self.shape_dist(s, p) <= tol)):
                 return s, list(range(len(pts)))
         return None
 
@@ -535,21 +721,22 @@ class Ruler:
         """Readout for cursor p near shape s, or None: dict(d, shape, foot, text, copy)."""
         pts, cal = s['pts'], s.get('cal')
         if s['kind'] == 'circle':
-            c, R = pts[0], max(dist(*pts), 1e-12)
-            r = dist(c, p)
-            edge = abs(r - R) * self.z
+            c, q, R = self.plane(pts[0]), self.plane(p), max(self.span(s), 1e-12)
+            r = dist(c, q)
+            edge = self.shape_dist(s, p) * self.z
             if r > R and edge > HIT:
                 return None
-            theta = (heading(c, p) - heading(*pts)) * (-1 if cal and cal['cw'] else 1) % 360
+            theta = (heading(c, q) - heading(c, self.plane(pts[1]))) * (-1 if cal and cal['cw'] else 1) % 360
             val = self.along_value(s, r)
             radial = f'{fmt(val)} {self.unit()}' if cal else f'r={self.fmt_len(r)}'
             return dict(d=min(edge, HIT), shape=s, foot=p, text=f'θ={theta:.2f}°  {radial}',
                         copy=f'{fmt(val)}, {theta:.3f}')
-        d, foot, along = polyline_foot(pts, p)
+        d, foot, along_px, i = polyline_foot(pts, p)
         if d * self.z > HIT:
             return None
+        along = self.plen(pts[:i + 1]) + dist(self.plane(pts[i]), self.plane(foot))
         if s['kind'] == 'axis':
-            val = cal and cal_value(cal, along / max(polyline_len(pts), 1e-12))
+            val = cal and cal_value(cal, along_px / max(polyline_len(pts), 1e-12))
             text = f"{fmt(val)} {cal['unit']}".rstrip() if cal else self.fmt_len(along)
             return dict(d=d * self.z, shape=s, foot=foot, text=text, copy=fmt(val) if cal else text)
         val = self.along_value(s, along)
@@ -619,7 +806,8 @@ class Ruler:
     def draw_shape(self, s, tag, color=None):
         k, pts = s['kind'], s['pts']
         color = color or (COL['sel'] if s is self.sel else
-                          COL['axis'] if k == 'axis' else COL['pt'] if k == 'pt' else COL['shape'])
+                          COL['axis'] if k == 'axis' else COL['pt'] if k == 'pt' else
+                          COL['ref'] if s.get('known') else COL['shape'])
         text = self.short(s)
         if k == 'pt':
             x, y = self.c(pts[0])
@@ -628,9 +816,8 @@ class Ruler:
                 self.cv.create_line(x + d[0], y + d[1], x + d[2], y + d[3], fill=color, width=2, tags=tag)
             self.label(x + 6, y - 4, text, color, tag)
         elif k == 'circle':
-            (cx, cy), r = self.c(pts[0]), dist(*pts) * self.z
-            for w, col in ((4, 'black'), (2, color)):
-                self.cv.create_oval(cx - r, cy - r, cx + r, cy + r, outline=col, width=w, tags=tag)
+            cx, cy = self.c(pts[0])
+            self.polyline(self.circle_pts(s), color, tag, closed=True)
             self.polyline(pts, color, tag, width=1, dash=(4, 3))
             self.label(cx + 4, cy - 4, text, color, tag)
         elif k == 'poly' and len(pts) >= 3:
@@ -653,7 +840,7 @@ class Ruler:
             self.label((ax + bx) / 2 + 6, (ay + by) / 2 - 6, text, color, tag)
         if s.get('cal') and k in CAL_KINDS:
             cal = s['cal']
-            v1 = cal['v1'] if k == 'axis' else self.along_value(s, span_px(s))
+            v1 = cal['v1'] if k == 'axis' else self.along_value(s, self.span(s))
             self.end_label(pts[0], pts[0], pts[1], fmt(cal['v0']), color, tag)
             self.end_label(pts[-1], pts[-2], pts[-1], fmt(v1), color, tag)
         if s is self.sel:
@@ -718,8 +905,7 @@ class Ruler:
                 cv.create_oval(x - 7, y - 7, x + 7, y + 7, outline=col, width=w, tags='cur')
             return
         if s['kind'] == 'circle':
-            (cx, cy), r = self.c(pts[0]), dist(*pts) * self.z
-            cv.create_oval(cx - r, cy - r, cx + r, cy + r, outline=COL['hot'], width=3, tags='cur')
+            self.polyline(self.circle_pts(s), COL['hot'], 'cur', width=3, closed=True)
             return
         n = len(pts)
         segs = list(zip(range(n), range(1, n))) + ([(n - 1, 0)] if s['kind'] == 'poly' else [])
@@ -776,7 +962,11 @@ class Ruler:
         elif self.sel in self.shapes:
             rows.append(('sel', f'{self.name(self.sel)}  {self.summary(self.sel)}', 'val'))
         sc = self.scale()
-        if sc:
+        if self.homog:
+            n, rms, u = self.h_fit['n'], self.fmt_len(self.h_fit['rms']), self.unit()
+            rows.append(('scale', f'homography ({n} known lengths, rms {rms}): here 1 px = '
+                                  f'{fmt(h_local(self.homog, p))} {u}'.rstrip(), 'val'))
+        elif sc:
             src = f'{self.name(self.scale_src)}: ' if self.scale_src in self.shapes else ''
             rows.append(('scale', f'{src}1 px = {fmt(sc[0])} {sc[1]}', 'val'))
         rows.append(('tool', self.hint(), 'dim'))
@@ -797,12 +987,16 @@ class Ruler:
         self.hud_pos = [e.x_root - self._hud_off[0], e.y_root - self._hud_off[1]]
         self.hud.place(x=self.hud_pos[0], y=self.hud_pos[1])
 
-    def start_cal(self, s):
+    def start_cal(self, s, ref=False):
         if s['kind'] not in CAL_KINDS + ('poly',):
             self.say('calibration applies to lines, paths, circles and areas')
             return
+        if ref and s['kind'] != 'line':
+            self.say('known lengths (homography) apply to lines')
+            return
         self.cur = None
-        self.calflow = dict(shape=s, steps=cal_steps(s['kind']), i=0, answers={}, prev=cal_previous(s))
+        prev = cal_previous(s) | ({'unit': self.h_unit or self.units() or ''} if ref else {})
+        self.calflow = dict(shape=s, steps=cal_steps('ref' if ref else s['kind']), i=0, answers={}, prev=prev, ref=ref)
         self.show_cal_step()
 
     def cal_anchor(self):
@@ -820,7 +1014,7 @@ class Ruler:
                            fg=COL['pt'] if error else COL['sel'])
         last = f['i'] == len(f['steps']) - 1
         self.chint.config(text=' · '.join(['Enter done' if last else 'Enter next', 'Esc cancel'] + ['⌫ back'] * (f['i'] > 0)))
-        placeholder = '' if key in ('v0', 'v1', 'area', 'unit') else prev or 'no'
+        placeholder = '' if key in ('v0', 'v1', 'area', 'known') else prev
         if not error:
             self.set_placeholder(placeholder)
         self.place_calbox()
@@ -860,9 +1054,14 @@ class Ruler:
         key = f['steps'][f['i']][0]
         s = f['shape']
         try:
-            ans = cal_answer(key, self.typed(), f['answers'], f['prev'], s['kind'], self.scale() is not None)
+            ans = cal_answer(key, self.typed(), f['answers'], f['prev'], s['kind'], self.units() is not None)
         except ValueError as err:
             self.show_cal_step(str(err))
+            return
+        if ans is None and f['ref']:
+            s['known'] = None
+            self.end_cal()
+            self.say(f'{self.name(s)}: no longer a known length · {self.refit()}')
             return
         if ans is None:
             was_ref = s is self.scale_src
@@ -877,26 +1076,28 @@ class Ruler:
         if f['i'] < len(f['steps']):
             self.show_cal_step()
             return
-        self.finish_cal(s, f['answers'])
+        msg = self.finish_cal(s, f['answers'])
         self.end_cal()
-        self.say(f'{self.name(s)}: {self.summary(s)}')
+        self.say(f'{self.name(s)}: {msg or self.summary(s)}')
 
     def finish_cal(self, s, a):
-        """Apply dialogue answers. Any non-axis calibration with a second value sets the image scale."""
+        """Apply dialogue answers: status message or None. Any non-axis calibration with a second value
+        sets the image scale; a known length refits the homography."""
         k = s['kind']
-        unit = a.get('unit') or (self.scale() or (0, ''))[1]
+        unit = a.get('unit') or self.units() or ''
+        if 'known' in a:
+            s['known'], self.h_unit = a['known'], a['unit']
+            return self.refit()
         if k == 'axis':
             s['cal'] = dict(v0=a['v0'], v1=a['v1'], unit=a['unit'], log=a['log'], cw=False)
-            return
+            return None
         if k == 'poly':
-            self.set_scale(s, a['area'], unit)
-            return
+            return self.set_scale(s, a['area'], unit)
         v0, v1 = a['v0'], a['v1']
         keep = v1 == KEEP
         direction = (s.get('cal') or {}).get('dir', 1) if keep else math.copysign(1, v1 - v0)
         s['cal'] = dict(v0=v0, dir=direction, cw=a.get('cw', False))
-        if not keep:
-            self.set_scale(s, abs(v1 - v0), unit)
+        return None if keep else self.set_scale(s, abs(v1 - v0), unit)
 
     def clear_cal(self, s):
         s['cal'] = None
@@ -959,6 +1160,8 @@ class Ruler:
         self.scale_src = None if s is self.scale_src else self.scale_src
         self.shapes.remove(s)
         self.sel = None if self.sel is s else self.sel
+        if s.get('known'):
+            self.msg = self.refit()
         self.redraw()
 
     # ------------------------------------------------------------- events
@@ -991,6 +1194,8 @@ class Ruler:
         if d:
             if d['kind'] == 'pan' and d['select'] and not d['moved']:
                 self.sel = self.nearest(e.x, e.y)
+            if d['kind'] in ('handle', 'move') and d['shape'].get('known'):
+                self.msg = self.refit()
             self.redraw()
             return
         if self.cur and self.press and math.hypot(e.x - self.press[0], e.y - self.press[1]) > 5:
@@ -1062,13 +1267,14 @@ class Ruler:
             'q': self.quit,
             'Return': self.enter, 'KP_Enter': self.enter,
             'c': self.calibrate_selected,
+            'h': self.known_selected,
             'Delete': lambda: self.sel and self.delete(self.sel),
             'BackSpace': self.backspace,
             'u': self.undo, 'z': self.undo,
             'y': self.copy_readout, 'Y': self.copy_points,
             'm': lambda: self.toggle('show_loupe'),
             'x': lambda: self.toggle('show_cross'),
-            'h': self.toggle_hud,
+            'H': self.toggle_hud,
             'question': self.toggle_help,
             'r': lambda: (setattr(self, 'view_touched', False), self.reset_view()),
             'plus': lambda: self.zoom_at(*self.mouse, 1.25), 'equal': lambda: self.zoom_at(*self.mouse, 1.25),
@@ -1086,6 +1292,12 @@ class Ruler:
             self.start_cal(self.sel)
         else:
             self.say('select a shape to calibrate (pan tool, click it)')
+
+    def known_selected(self):
+        if self.sel in self.shapes:
+            self.start_cal(self.sel, ref=True)
+        else:
+            self.say('select a line to give it a known length (pan tool, click it)')
 
     def copy_panel_selection(self):
         try:
