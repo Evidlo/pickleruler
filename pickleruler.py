@@ -24,7 +24,7 @@ import tkinter.font as tkfont
 
 from PIL import Image, ImageGrab, ImageTk
 
-VERSION = '0.0.9'
+VERSION = '0.0.10'
 NEED = {'line': 2, 'axis': 2, 'angle': 3, 'circle': 2, 'pt': 1, 'poly': 0, 'path': 0}
 TOOLS = [
     ('pan', 'v', 'Pan'),
@@ -741,6 +741,8 @@ class Ruler:
             return dict(d=d * self.z, shape=s, foot=foot, text=text, copy=fmt(val) if cal else text)
         val = self.along_value(s, along)
         text = f'{fmt(val)} {self.unit()}' if cal else self.fmt_len(along)
+        if s['kind'] == 'path' and len(pts) > 2:
+            text += f"  seg {i + 1}: {self.fmt_len(dist(self.plane(pts[i]), self.plane(pts[i + 1])))}"
         return dict(d=d * self.z, shape=s, foot=foot, text=text, copy=fmt(val))
 
     def find_hover(self, x, y):

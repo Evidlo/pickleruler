@@ -2,6 +2,10 @@
 
 Newest first.
 
+## 2026-12-09 — path hover shows segment length (0.0.10, both versions)
+- Hovering a path with ≥2 segments appends `seg i: <length>` (on the plane, in image units) to the
+  along-path readout. Copy value unchanged.
+
 ## 2026-10-30 — homography from known lengths (0.0.9, both versions)
 - `h` on a selected line gives it a known length (dialog: known length, units; units default to the last
   ones). Known-length lines are orange and labelled `(known 15.24 Δ+0.01)`; Δ = measured − known once fitted.

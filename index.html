@@ -103,7 +103,7 @@
 <script>
 'use strict';
 
-const VERSION = '0.0.9';
+const VERSION = '0.0.10';
 const NEED = { line: 2, axis: 2, angle: 3, circle: 2, pt: 1, poly: 0, path: 0 };
 const TOOLS = [
   ['pan', 'v', 'Pan'], ['line', 'l', 'Line'], ['angle', 'p', 'Protractor'], ['poly', 'a', 'Area'],
@@ -594,7 +594,8 @@ function hoverInfo(s, p) {
     return { d: d * V.z, shape: s, foot, text, copy: cal ? fmt(val) : text };
   }
   const val = alongValue(s, along);
-  return { d: d * V.z, shape: s, foot, text: cal ? `${fmt(val)} ${unit()}` : fmtLen(along), copy: fmt(val) };
+  const seg = s.kind === 'path' && pts.length > 2 ? `  seg ${i + 1}: ${fmtLen(dist(plane(pts[i]), plane(pts[i + 1])))}` : '';
+  return { d: d * V.z, shape: s, foot, text: (cal ? `${fmt(val)} ${unit()}` : fmtLen(along)) + seg, copy: fmt(val) };
 }
 
 function findHover() {

@@ -165,6 +165,7 @@ def steps():
     check('blank point 1 clears calibration', r.shapes[-1]['cal'] is None, True)
     same('clearing the reference returns image to px', r.scale(), None)
     check('uncalibrated path distance px', float(hover((251, 200))['copy']), 150)
+    same('path hover shows segment length', r.hover['text'], '150.0 px  seg 2: 100.0 px')
     r.start_cal(r.shapes[-1])
     values('0', '1', '')
 

@@ -70,6 +70,7 @@
     same('blank point 1 clears calibration', S.shapes.at(-1).cal, null);
     same('clearing the reference returns image to px', P.scale(), null);
     check('uncalibrated path distance px', +hover([251, 200]).copy, 150);
+    same('path hover shows segment length', S.hover.text, '150.0 px  seg 2: 100.0 px');
     key('c'); values('0', '1', '');
     key('o'); clicks([600, 300], [650, 300]); key('c'); values('0', '1', '', '');
     key('c'); values('0'); inp.value = ''; press('Backspace');
